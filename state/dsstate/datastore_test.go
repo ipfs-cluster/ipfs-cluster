@@ -84,7 +84,8 @@ func TestGet(t *testing.T) {
 }
 
 func TestList(t *testing.T) {
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
 	defer func() {
 		if r := recover(); r != nil {
 			t.Fatal("paniced")
@@ -99,9 +100,6 @@ func TestList(t *testing.T) {
 			t.Error(err)
 		}
 	}()
-
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
 
 	var list0 api.Pin
 	for {
