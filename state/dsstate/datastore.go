@@ -191,7 +191,11 @@ func (st *State) List(ctx context.Context, out chan<- api.Pin) error {
 			logger.Errorf("error deserializing pin (%s): %s", r.Key, err)
 			continue
 		}
-		out <- p
+		select {
+		case out <- p:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 
 		if total > 0 && total%500000 == 0 {
 			logger.Infof("Full pinset listing in progress: %d pins so far", total)

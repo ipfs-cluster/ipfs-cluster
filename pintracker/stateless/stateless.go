@@ -366,11 +366,15 @@ func (spt *Tracker) StatusAll(ctx context.Context, filter api.TrackerStatus, out
 		}
 	}
 
+	// Stop the datastore iterator when the status consumer goes away.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
 	// Prepare pinset streaming
 	statePins := make(chan api.Pin, pinsChannelSize)
 	go func() {
-		err = st.List(ctx, statePins)
-		if err != nil {
+		err := st.List(ctx, statePins)
+		if err != nil && !errors.Is(err, ctx.Err()) {
 			logger.Error(err)
 		}
 	}()
@@ -391,7 +395,9 @@ func (spt *Tracker) StatusAll(ctx context.Context, filter api.TrackerStatus, out
 	for p := range statePins {
 		select {
 		case <-ctx.Done():
+			return ctx.Err()
 		case <-spt.ctx.Done():
+			return spt.ctx.Err()
 		default:
 		}
 
@@ -563,10 +569,14 @@ func (spt *Tracker) RecoverAll(ctx context.Context, out chan<- api.PinInfo) erro
 	ctx, span := trace.StartSpan(ctx, "tracker/stateless/RecoverAll")
 	defer span.End()
 
+	// A full queue stops the consumer early. Release the pinset map and
+	// iterator without canceling work already queued for pinning.
+	listCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	statusesCh := make(chan api.PinInfo, 1024)
 	go func() {
-		err := spt.StatusAll(ctx, api.TrackerStatusUndefined, statusesCh)
-		if err != nil {
+		err := spt.StatusAll(listCtx, api.TrackerStatusUndefined, statusesCh)
+		if err != nil && !errors.Is(err, listCtx.Err()) {
 			logger.Error(err)
 		}
 	}()

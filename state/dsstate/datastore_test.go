@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/ipfs-cluster/ipfs-cluster/api"
@@ -148,4 +149,35 @@ func TestMarshalUnmarshal(t *testing.T) {
 	if !get.Cid.Equals(c.Cid) {
 		t.Error("expected different cid")
 	}
+}
+
+func TestListCanceledWhileSending(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		st := newState(t)
+		if err := st.Add(ctx, c); err != nil {
+			t.Fatal(err)
+		}
+
+		out := make(chan api.Pin)
+		done := make(chan error, 1)
+		go func() { done <- st.List(ctx, out) }()
+		// Wait for List to block sending the pin, then abandon the stream.
+		synctest.Wait()
+		cancel()
+		synctest.Wait()
+		select {
+		case err := <-done:
+			if err != context.Canceled {
+				t.Fatalf("expected cancellation, got %v", err)
+			}
+			if _, ok := <-out; ok {
+				t.Fatal("expected a closed pin channel")
+			}
+		default:
+			<-out // Release the blocked sender on failure.
+			t.Fatal("List still blocked on send after cancellation")
+		}
+	})
 }

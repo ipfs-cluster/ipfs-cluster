@@ -573,3 +573,58 @@ func TestAttemptCountAndPriority(t *testing.T) {
 		t.Errorf("errPin should have 2 attempt counts to unpin: %+v", st)
 	}
 }
+
+// Keep the listing open after the first two pins, as it would be for a
+// large catalog when recovery stops consuming results.
+type pendingListing struct {
+	state.ReadOnly
+	done chan struct{}
+}
+
+func (s pendingListing) List(ctx context.Context, out chan<- api.Pin) error {
+	defer close(s.done)
+	defer close(out)
+	out <- api.PinWithOpts(test.Cid3, pinOpts)
+	out <- api.PinWithOpts(test.Cid4, pinOpts)
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func TestRecoverAllFullQueueCancelsListing(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	st, err := getStateFunc(t, api.PinWithOpts(test.Cid3, pinOpts), api.PinWithOpts(test.Cid4, pinOpts))(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listing := pendingListing{st, make(chan struct{})}
+	// No pin workers: the first pin fills the queue and the second must fail.
+	cfg := &Config{MaxPinQueueSize: 1}
+	spt := New(cfg, test.PeerID1, test.PeerName1, func(context.Context) (state.ReadOnly, error) {
+		return listing, nil
+	})
+	defer spt.Shutdown(ctx)
+	spt.SetClient(mockRPCClient(t))
+
+	out := make(chan api.PinInfo, 2)
+	if err := spt.RecoverAll(ctx, out); !errors.Is(err, ErrFullQueue) {
+		t.Fatalf("expected a full queue, got %v", err)
+	}
+	select {
+	case <-listing.done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("listing still running after RecoverAll returned")
+	}
+	if ctx.Err() != nil {
+		t.Fatal("recovery canceled the caller")
+	}
+	select {
+	case op := <-spt.pinCh:
+		if op.Cid() != test.Cid3 || op.Canceled() {
+			t.Fatal("expected the first pin to remain queued and active")
+		}
+	default:
+		t.Fatal("missing queued pin")
+	}
+}
