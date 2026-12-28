@@ -212,8 +212,9 @@ func NewCluster(
 	c.wg.Add(1)
 	go func() {
 		defer c.wg.Done()
-		c.ready(ReadyTimeout)
-		c.run()
+		if c.ready(ReadyTimeout) {
+			c.run()
+		}
 	}()
 
 	return c, nil
@@ -747,7 +748,9 @@ func (c *Cluster) run() {
 	}()
 }
 
-func (c *Cluster) ready(timeout time.Duration) {
+// ready reports whether the cluster can start its workers. On failure it
+// starts Shutdown asynchronously because Shutdown waits for this goroutine.
+func (c *Cluster) ready(timeout time.Duration) bool {
 	ctx, span := trace.StartSpan(c.ctx, "cluster/ready")
 	defer span.End()
 
@@ -772,12 +775,12 @@ This might be due to one or several causes:
     same version of IPFS-cluster.
 **************************************************
 `)
-		c.Shutdown(ctx)
-		return
+		go c.Shutdown(ctx)
+		return false
 	case <-c.consensus.Ready(ctx):
 		// Consensus ready means the state is up to date.
 	case <-c.ctx.Done():
-		return
+		return false
 	}
 
 	// Cluster is ready.
@@ -785,8 +788,8 @@ This might be due to one or several causes:
 	peers, err := c.consensus.Peers(ctx)
 	if err != nil {
 		logger.Error(err)
-		c.Shutdown(ctx)
-		return
+		go c.Shutdown(ctx)
+		return false
 	}
 
 	logger.Info("Cluster Peers (without including ourselves):")
@@ -804,7 +807,7 @@ This might be due to one or several causes:
 	logger.Info("Waiting for IPFS to be ready...")
 	select {
 	case <-ctx.Done():
-		return
+		return false
 	case <-c.ipfs.Ready(ctx):
 		ipfsid, err := c.ipfs.ID(ctx)
 		if err != nil {
@@ -819,6 +822,7 @@ This might be due to one or several causes:
 	c.readyB = true
 	c.shutdownLock.Unlock()
 	logger.Info("** IPFS Cluster is READY **")
+	return true
 }
 
 // Ready returns a channel which signals when this peer is

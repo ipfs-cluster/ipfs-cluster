@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/ipfs-cluster/ipfs-cluster/adder/sharding"
@@ -24,6 +25,7 @@ import (
 	gopath "github.com/ipfs/boxo/path"
 	rpc "github.com/libp2p/go-libp2p-gorpc"
 	peer "github.com/libp2p/go-libp2p/core/peer"
+	mocknet "github.com/libp2p/go-libp2p/p2p/net/mock"
 )
 
 type mockComponent struct {
@@ -241,6 +243,79 @@ func shutdownTestingCluster(ctx context.Context, t *testing.T, cl *Cluster) {
 	cl.dht.Close()
 	cl.host.Close()
 	cl.datastore.Close()
+}
+
+// Stub the components needed by NewCluster. No workers should run when
+// consensus fails to start.
+type startupComponents struct {
+	Consensus
+	PinTracker
+	PeerMonitor
+	PinAllocator
+	Informer
+	ready       chan struct{}
+	peersCalled bool
+}
+
+func (*startupComponents) SetClient(*rpc.Client)          {}
+func (*startupComponents) Shutdown(context.Context) error { return nil }
+
+func (s *startupComponents) Ready(context.Context) <-chan struct{} {
+	return s.ready
+}
+
+func (s *startupComponents) Peers(context.Context) ([]peer.ID, error) {
+	s.peersCalled = true
+	return nil, errors.New("cannot read consensus peers")
+}
+
+func TestClusterShutdownOnStartupFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		consensusReady bool
+	}{
+		{"consensus timeout", false},
+		{"peers error", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mn := mocknet.New()
+			defer mn.Close()
+			h, err := mn.GenPeer()
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg := &Config{}
+			if err := cfg.LoadJSON(testingClusterCfg); err != nil {
+				t.Fatal(err)
+			}
+			cfg.SetBaseDir(t.TempDir())
+
+			// Use virtual time to exercise the timeout without changing ReadyTimeout.
+			synctest.Test(t, func(t *testing.T) {
+				s := &startupComponents{ready: make(chan struct{})}
+				if tc.consensusReady {
+					close(s.ready)
+				}
+				cl := createCluster(t, h, nil, cfg, nil, s, nil, &mockConnector{}, s, s, s, s, &mockTracer{})
+				select {
+				case <-cl.Done():
+				case <-time.After(ReadyTimeout + time.Second):
+					t.Fatal("shutdown blocked after startup failure")
+				}
+				if s.peersCalled != tc.consensusReady {
+					t.Fatalf("Peers called = %v, want %v", s.peersCalled, tc.consensusReady)
+				}
+				select {
+				case <-cl.Ready():
+					t.Fatal("failed cluster signaled readiness")
+				default:
+				}
+				if err := cl.Shutdown(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+			})
+		})
+	}
 }
 
 func TestClusterShutdown(t *testing.T) {
