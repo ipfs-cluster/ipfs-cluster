@@ -24,6 +24,7 @@ import (
 
 	gopath "github.com/ipfs/boxo/path"
 	rpc "github.com/libp2p/go-libp2p-gorpc"
+	"github.com/libp2p/go-libp2p/core/host"
 	peer "github.com/libp2p/go-libp2p/core/peer"
 	mocknet "github.com/libp2p/go-libp2p/p2p/net/mock"
 )
@@ -245,8 +246,8 @@ func shutdownTestingCluster(ctx context.Context, t *testing.T, cl *Cluster) {
 	cl.datastore.Close()
 }
 
-// Stub the components needed by NewCluster. No workers should run when
-// consensus fails to start.
+// Stub the components needed by NewCluster when startup stops before
+// the cluster can launch its workers.
 type startupComponents struct {
 	Consensus
 	PinTracker
@@ -255,6 +256,7 @@ type startupComponents struct {
 	Informer
 	ready       chan struct{}
 	peersCalled bool
+	peersErr    error
 }
 
 func (*startupComponents) SetClient(*rpc.Client)          {}
@@ -266,7 +268,23 @@ func (s *startupComponents) Ready(context.Context) <-chan struct{} {
 
 func (s *startupComponents) Peers(context.Context) ([]peer.ID, error) {
 	s.peersCalled = true
-	return nil, errors.New("cannot read consensus peers")
+	return nil, s.peersErr
+}
+
+func startupHostAndConfig(t *testing.T) (host.Host, *Config) {
+	t.Helper()
+	mn := mocknet.New()
+	t.Cleanup(func() { mn.Close() })
+	h, err := mn.GenPeer()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &Config{}
+	if err := cfg.LoadJSON(testingClusterCfg); err != nil {
+		t.Fatal(err)
+	}
+	cfg.SetBaseDir(t.TempDir())
+	return h, cfg
 }
 
 func TestClusterShutdownOnStartupFailure(t *testing.T) {
@@ -278,22 +296,13 @@ func TestClusterShutdownOnStartupFailure(t *testing.T) {
 		{"peers error", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mn := mocknet.New()
-			defer mn.Close()
-			h, err := mn.GenPeer()
-			if err != nil {
-				t.Fatal(err)
-			}
-			cfg := &Config{}
-			if err := cfg.LoadJSON(testingClusterCfg); err != nil {
-				t.Fatal(err)
-			}
-			cfg.SetBaseDir(t.TempDir())
+			h, cfg := startupHostAndConfig(t)
 
 			// Use virtual time to exercise the timeout without changing ReadyTimeout.
 			synctest.Test(t, func(t *testing.T) {
 				s := &startupComponents{ready: make(chan struct{})}
 				if tc.consensusReady {
+					s.peersErr = errors.New("cannot read consensus peers")
 					close(s.ready)
 				}
 				cl := createCluster(t, h, nil, cfg, nil, s, nil, &mockConnector{}, s, s, s, s, &mockTracer{})
@@ -314,6 +323,74 @@ func TestClusterShutdownOnStartupFailure(t *testing.T) {
 					t.Fatal(err)
 				}
 			})
+		})
+	}
+}
+
+type startupConnector struct {
+	mockConnector
+	inID           chan struct{}
+	stopping       chan struct{}
+	waitForStartup func()
+}
+
+func (m *startupConnector) ID(ctx context.Context) (api.IPFSID, error) {
+	close(m.inID)
+	select {
+	case <-m.stopping:
+		return m.mockConnector.ID(ctx)
+	case <-ctx.Done():
+		return api.IPFSID{}, ctx.Err()
+	}
+}
+
+func (m *startupConnector) Shutdown(context.Context) error {
+	if m.stopping != nil {
+		close(m.stopping)
+		// Force ID to return while Shutdown still holds the lock, before cancel.
+		m.waitForStartup()
+	}
+	return nil
+}
+
+func TestClusterShutdownDuringIPFSID(t *testing.T) {
+	for _, phase := range []string{"during teardown", "after cancellation"} {
+		t.Run(phase, func(t *testing.T) {
+			h, cfg := startupHostAndConfig(t)
+			s := &startupComponents{ready: make(chan struct{})}
+			close(s.ready)
+			ipfs := &startupConnector{inID: make(chan struct{})}
+			if phase == "during teardown" {
+				ipfs.stopping = make(chan struct{})
+			}
+			cl := createCluster(t, h, nil, cfg, nil, s, nil, ipfs, s, s, s, s, &mockTracer{})
+			select {
+			case <-ipfs.inID:
+			case <-time.After(5 * time.Second):
+				t.Fatal("startup did not reach IPFS ID")
+			}
+
+			ipfs.waitForStartup = cl.wg.Wait
+			stopped := make(chan error, 1)
+			go func() { stopped <- cl.Shutdown(t.Context()) }()
+			select {
+			case err := <-stopped:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("shutdown blocked waiting for startup")
+			}
+			select {
+			case <-cl.Done():
+			default:
+				t.Fatal("shutdown returned without closing Done")
+			}
+			select {
+			case <-cl.Ready():
+				t.Fatal("cluster signaled readiness during shutdown")
+			default:
+			}
 		})
 	}
 }

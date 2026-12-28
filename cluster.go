@@ -82,7 +82,6 @@ type Cluster struct {
 
 	doneCh  chan struct{}
 	readyCh chan struct{}
-	readyB  bool
 	wg      sync.WaitGroup
 
 	// peerAdd
@@ -175,7 +174,6 @@ func NewCluster(
 		removed:           false,
 		doneCh:            make(chan struct{}),
 		readyCh:           make(chan struct{}),
-		readyB:            false,
 	}
 
 	// PeerAddresses are assumed to be permanent and have the maximum
@@ -707,8 +705,21 @@ func (c *Cluster) repinFromPeer(ctx context.Context, p peer.ID, pin api.Pin) {
 	}
 }
 
-// run launches some go-routines which live throughout the cluster's life
+// run signals readiness and launches the cluster's background workers.
 func (c *Cluster) run() {
+	// Shutdown holds the write lock while waiting for startup to finish.
+	// Never wait for it here or start workers once teardown has begun.
+	if !c.shutdownLock.TryRLock() {
+		return
+	}
+	defer c.shutdownLock.RUnlock()
+	if c.ctx.Err() != nil {
+		return
+	}
+
+	close(c.readyCh)
+	logger.Info("** IPFS Cluster is READY **")
+
 	c.wg.Add(1)
 	go func() {
 		defer c.wg.Done()
@@ -817,11 +828,6 @@ This might be due to one or several causes:
 		}
 	}
 
-	close(c.readyCh)
-	c.shutdownLock.Lock()
-	c.readyB = true
-	c.shutdownLock.Unlock()
-	logger.Info("** IPFS Cluster is READY **")
 	return true
 }
 
@@ -854,6 +860,13 @@ func (c *Cluster) Shutdown(ctx context.Context) error {
 
 	logger.Info("shutting down Cluster")
 
+	ready := false
+	select {
+	case <-c.readyCh:
+		ready = true
+	default:
+	}
+
 	// Shutdown APIs first, avoids more requests coming through.
 	for _, api := range c.apis {
 		if err := api.Shutdown(ctx); err != nil {
@@ -870,7 +883,7 @@ func (c *Cluster) Shutdown(ctx context.Context) error {
 
 	// Try to store peerset file for all known peers whatsoever
 	// if we got ready (otherwise, don't overwrite anything)
-	if c.readyB {
+	if ready {
 		// Ignoring error since it's a best-effort
 		c.peerManager.SavePeerstoreForPeers(c.host.Peerstore().Peers())
 	}
@@ -879,7 +892,7 @@ func (c *Cluster) Shutdown(ctx context.Context) error {
 	// - consensus is initialized
 	// - cluster was ready (no bootstrapping error)
 	// - We are not removed already (means watchPeers() called us)
-	if c.consensus != nil && c.config.LeaveOnShutdown && c.readyB && !c.removed {
+	if c.consensus != nil && c.config.LeaveOnShutdown && ready && !c.removed {
 		c.removed = true
 		_, err := c.consensus.Peers(ctx)
 		if err == nil {
@@ -901,7 +914,7 @@ func (c *Cluster) Shutdown(ctx context.Context) error {
 
 	// We left the cluster or were removed. Remove any consensus-specific
 	// state.
-	if c.removed && c.readyB {
+	if c.removed && ready {
 		err := c.consensus.Clean(ctx)
 		if err != nil {
 			logger.Error("cleaning consensus: ", err)
