@@ -82,7 +82,6 @@ type Cluster struct {
 
 	doneCh  chan struct{}
 	readyCh chan struct{}
-	readyB  bool
 	wg      sync.WaitGroup
 
 	// peerAdd
@@ -175,7 +174,6 @@ func NewCluster(
 		removed:           false,
 		doneCh:            make(chan struct{}),
 		readyCh:           make(chan struct{}),
-		readyB:            false,
 	}
 
 	// PeerAddresses are assumed to be permanent and have the maximum
@@ -212,8 +210,9 @@ func NewCluster(
 	c.wg.Add(1)
 	go func() {
 		defer c.wg.Done()
-		c.ready(ReadyTimeout)
-		c.run()
+		if c.ready(ReadyTimeout) {
+			c.run()
+		}
 	}()
 
 	return c, nil
@@ -706,8 +705,21 @@ func (c *Cluster) repinFromPeer(ctx context.Context, p peer.ID, pin api.Pin) {
 	}
 }
 
-// run launches some go-routines which live throughout the cluster's life
+// run signals readiness and launches the cluster's background workers.
 func (c *Cluster) run() {
+	// Shutdown holds the write lock while waiting for startup to finish.
+	// Never wait for it here or start workers once teardown has begun.
+	if !c.shutdownLock.TryRLock() {
+		return
+	}
+	defer c.shutdownLock.RUnlock()
+	if c.ctx.Err() != nil {
+		return
+	}
+
+	close(c.readyCh)
+	logger.Info("** IPFS Cluster is READY **")
+
 	c.wg.Add(1)
 	go func() {
 		defer c.wg.Done()
@@ -747,7 +759,9 @@ func (c *Cluster) run() {
 	}()
 }
 
-func (c *Cluster) ready(timeout time.Duration) {
+// ready reports whether the cluster can start its workers. On failure it
+// starts Shutdown asynchronously because Shutdown waits for this goroutine.
+func (c *Cluster) ready(timeout time.Duration) bool {
 	ctx, span := trace.StartSpan(c.ctx, "cluster/ready")
 	defer span.End()
 
@@ -772,12 +786,12 @@ This might be due to one or several causes:
     same version of IPFS-cluster.
 **************************************************
 `)
-		c.Shutdown(ctx)
-		return
+		go c.Shutdown(ctx)
+		return false
 	case <-c.consensus.Ready(ctx):
 		// Consensus ready means the state is up to date.
 	case <-c.ctx.Done():
-		return
+		return false
 	}
 
 	// Cluster is ready.
@@ -785,8 +799,8 @@ This might be due to one or several causes:
 	peers, err := c.consensus.Peers(ctx)
 	if err != nil {
 		logger.Error(err)
-		c.Shutdown(ctx)
-		return
+		go c.Shutdown(ctx)
+		return false
 	}
 
 	logger.Info("Cluster Peers (without including ourselves):")
@@ -804,7 +818,7 @@ This might be due to one or several causes:
 	logger.Info("Waiting for IPFS to be ready...")
 	select {
 	case <-ctx.Done():
-		return
+		return false
 	case <-c.ipfs.Ready(ctx):
 		ipfsid, err := c.ipfs.ID(ctx)
 		if err != nil {
@@ -814,11 +828,7 @@ This might be due to one or several causes:
 		}
 	}
 
-	close(c.readyCh)
-	c.shutdownLock.Lock()
-	c.readyB = true
-	c.shutdownLock.Unlock()
-	logger.Info("** IPFS Cluster is READY **")
+	return true
 }
 
 // Ready returns a channel which signals when this peer is
@@ -850,6 +860,13 @@ func (c *Cluster) Shutdown(ctx context.Context) error {
 
 	logger.Info("shutting down Cluster")
 
+	ready := false
+	select {
+	case <-c.readyCh:
+		ready = true
+	default:
+	}
+
 	// Shutdown APIs first, avoids more requests coming through.
 	for _, api := range c.apis {
 		if err := api.Shutdown(ctx); err != nil {
@@ -866,7 +883,7 @@ func (c *Cluster) Shutdown(ctx context.Context) error {
 
 	// Try to store peerset file for all known peers whatsoever
 	// if we got ready (otherwise, don't overwrite anything)
-	if c.readyB {
+	if ready {
 		// Ignoring error since it's a best-effort
 		c.peerManager.SavePeerstoreForPeers(c.host.Peerstore().Peers())
 	}
@@ -875,7 +892,7 @@ func (c *Cluster) Shutdown(ctx context.Context) error {
 	// - consensus is initialized
 	// - cluster was ready (no bootstrapping error)
 	// - We are not removed already (means watchPeers() called us)
-	if c.consensus != nil && c.config.LeaveOnShutdown && c.readyB && !c.removed {
+	if c.consensus != nil && c.config.LeaveOnShutdown && ready && !c.removed {
 		c.removed = true
 		_, err := c.consensus.Peers(ctx)
 		if err == nil {
@@ -897,7 +914,7 @@ func (c *Cluster) Shutdown(ctx context.Context) error {
 
 	// We left the cluster or were removed. Remove any consensus-specific
 	// state.
-	if c.removed && c.readyB {
+	if c.removed && ready {
 		err := c.consensus.Clean(ctx)
 		if err != nil {
 			logger.Error("cleaning consensus: ", err)
