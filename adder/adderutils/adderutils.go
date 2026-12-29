@@ -22,7 +22,9 @@ var logger = logging.Logger("adder")
 // AddMultipartHTTPHandler is a helper function to add content
 // uploaded using a multipart request. The outputTransform parameter
 // allows to customize the http response output format to something
-// else than api.AddedOutput objects.
+// else than api.AddedOutput objects. For the default format, failures before
+// the first result return a JSON error. Streaming errors are also reported
+// in the X-Stream-Error trailer.
 func AddMultipartHTTPHandler(
 	ctx context.Context,
 	rpc *rpc.Client,
@@ -41,7 +43,8 @@ func AddMultipartHTTPHandler(
 	}
 	defer dags.Close()
 
-	if outputTransform == nil {
+	customOutput := outputTransform != nil
+	if !customOutput {
 		outputTransform = func(in api.AddedOutput) interface{} { return in }
 	}
 
@@ -66,27 +69,17 @@ func AddMultipartHTTPHandler(
 			bufOutput = buildOutput(output, outputTransform)
 		}()
 
-		enc := json.NewEncoder(w)
 		add := adder.New(dags, params, output)
 		root, err := add.FromMultipart(ctx, reader)
-		if err != nil { // Send an error
+		wg.Wait()
+		if err != nil {
 			logger.Error(err)
-			w.WriteHeader(http.StatusInternalServerError)
-			errorResp := api.Error{
-				Code:    http.StatusInternalServerError,
-				Message: err.Error(),
-			}
-
-			if err := enc.Encode(errorResp); err != nil {
-				logger.Error(err)
-			}
-			wg.Wait()
+			writeAddError(w, err)
 			return root, err
 		}
-		wg.Wait()
 		w.WriteHeader(http.StatusOK)
-		enc.Encode(bufOutput)
-		return root, err
+		json.NewEncoder(w).Encode(bufOutput)
+		return root, nil
 	}
 
 	// handle stream-adding. This should be the default.
@@ -95,27 +88,49 @@ func AddMultipartHTTPHandler(
 	w.Header().Set("X-Chunked-Output", "1")
 	// Used by go-ipfs to signal errors half-way through the stream.
 	w.Header().Set("Trailer", "X-Stream-Error")
-	w.WriteHeader(http.StatusOK)
+	// Keep the IPFS proxy's custom stream format. For REST, let the first
+	// result commit the status so an earlier failure can still return 500.
+	if customOutput {
+		w.WriteHeader(http.StatusOK)
+	}
+	var started bool
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		streamOutput(w, output, outputTransform)
+		started = streamOutput(w, output, outputTransform)
 	}()
 	add := adder.New(dags, params, output)
 	root, err := add.FromMultipart(ctx, reader)
+	// Drain queued progress before deciding whether the stream has started.
+	wg.Wait()
 	if err != nil {
 		logger.Error(err)
-		// Set trailer with error
+		if !started && !customOutput {
+			w.Header().Del("X-Chunked-Output")
+			writeAddError(w, err)
+		}
 		w.Header().Set("X-Stream-Error", err.Error())
 	}
-	wg.Wait()
 	return root, err
 }
 
-func streamOutput(w http.ResponseWriter, output chan api.AddedOutput, transform func(api.AddedOutput) interface{}) {
+func writeAddError(w http.ResponseWriter, err error) {
+	w.WriteHeader(http.StatusInternalServerError)
+	errorResp := api.Error{
+		Code:    http.StatusInternalServerError,
+		Message: err.Error(),
+	}
+	if err := json.NewEncoder(w).Encode(errorResp); err != nil {
+		logger.Error(err)
+	}
+}
+
+func streamOutput(w http.ResponseWriter, output chan api.AddedOutput, transform func(api.AddedOutput) interface{}) bool {
 	flusher, flush := w.(http.Flusher)
 	enc := json.NewEncoder(w)
+	started := false
 	for v := range output {
+		started = true
 		err := enc.Encode(transform(v))
 		if err != nil {
 			logger.Error(err)
@@ -125,6 +140,7 @@ func streamOutput(w http.ResponseWriter, output chan api.AddedOutput, transform 
 			flusher.Flush()
 		}
 	}
+	return started
 }
 
 func buildOutput(output chan api.AddedOutput, transform func(api.AddedOutput) interface{}) []interface{} {

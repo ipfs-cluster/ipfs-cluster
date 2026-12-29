@@ -324,7 +324,7 @@ func (api *API) addHandler(w http.ResponseWriter, r *http.Request) {
 
 	api.SetHeaders(w)
 
-	// any errors sent as trailer
+	// Report early errors as JSON and streaming errors in the trailer.
 	adderutils.AddMultipartHTTPHandler(
 		r.Context(),
 		api.rpcClient,

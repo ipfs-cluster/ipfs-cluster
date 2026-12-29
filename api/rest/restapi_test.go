@@ -2,6 +2,7 @@ package rest
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -13,6 +14,7 @@ import (
 	test "github.com/ipfs-cluster/ipfs-cluster/api/common/test"
 	clustertest "github.com/ipfs-cluster/ipfs-cluster/test"
 
+	"github.com/ipfs/boxo/files"
 	libp2p "github.com/libp2p/go-libp2p"
 	peer "github.com/libp2p/go-libp2p/core/peer"
 	ma "github.com/multiformats/go-multiaddr"
@@ -166,6 +168,69 @@ func TestAPIAddFileEndpointBadContentType(t *testing.T) {
 	}
 
 	test.BothEndpoints(t, tf)
+}
+
+func TestAPIAddFileEndpointAllocationError(t *testing.T) {
+	rest := testAPI(t)
+	defer rest.Shutdown(context.Background())
+
+	// The mock allocator can only allocate to one peer.
+	const want = "replMin too high"
+	const content = "test"
+	url := test.HTTPURL(rest) + "/add?replication-min=2"
+	for _, tc := range []struct {
+		name    string
+		query   string
+		status  int
+		trailer bool
+	}{
+		{"before output", "", http.StatusInternalServerError, true},
+		{"after progress", "&progress=true", http.StatusOK, true},
+		{"buffered", "&stream-channels=false", http.StatusInternalServerError, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := files.NewMapDirectory(map[string]files.Node{
+				"file.txt": files.NewBytesFile([]byte(content)),
+			})
+			body := files.NewMultiFileReader(dir, true, false)
+			contentType := "multipart/form-data; boundary=" + body.Boundary()
+			resp, err := http.Post(url+tc.query, contentType, body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			// Read to EOF before inspecting the trailer.
+			data, err := io.ReadAll(resp.Body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if resp.StatusCode != tc.status {
+				t.Fatalf("expected HTTP %d, got %s: %s", tc.status, resp.Status, data)
+			}
+			trailer := resp.Trailer.Get("X-Stream-Error")
+			if strings.Contains(trailer, want) != tc.trailer {
+				t.Fatalf("unexpected error trailer: %q", trailer)
+			}
+			if tc.status == http.StatusOK {
+				var progress api.AddedOutput
+				if err := json.Unmarshal(data, &progress); err != nil {
+					t.Fatal(err)
+				}
+				if progress.Bytes != uint64(len(content)) {
+					t.Fatalf("expected progress, got %s", data)
+				}
+				return
+			}
+
+			var apiErr api.Error
+			if err := json.Unmarshal(data, &apiErr); err != nil {
+				t.Fatal(err)
+			}
+			if apiErr.Code != tc.status || !strings.Contains(apiErr.Message, want) {
+				t.Fatalf("unexpected allocation error: %s", data)
+			}
+		})
+	}
 }
 
 func TestAPIAddFileEndpointLocal(t *testing.T) {
